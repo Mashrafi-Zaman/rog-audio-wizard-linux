@@ -1,0 +1,174 @@
+#!/usr/bin/python3
+"""ROG Audio Wizard for Linux - pick the ICEsound profile, like ASUS Audio Wizard on Windows."""
+import importlib.machinery
+import importlib.util
+import os
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Gdk  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for cand in (os.path.join(HERE, "rog-audio-wizard-ctl"),
+             os.path.expanduser("~/.local/bin/rog-audio-wizard-ctl"),
+             "/usr/local/bin/rog-audio-wizard-ctl"):
+    if os.path.exists(cand):
+        _l = importlib.machinery.SourceFileLoader("rogaw", cand)
+        _s = importlib.util.spec_from_loader("rogaw", _l)
+        ctl = importlib.util.module_from_spec(_s)
+        _l.exec_module(ctl)
+        break
+else:
+    raise SystemExit("rog-audio-wizard-ctl not found")
+
+DESCR = {
+    "War Room": "Clear voices, gentle lift",
+    "Battlefield": "Punchy low-mids for games",
+    "Multimedia": "Balanced and bright",
+    "Action": "Loud and lively",
+    "Soundspace": "Loudest - wide and clear",
+    "Off": "No processing",
+}
+GAIN = {"War Room": "+2 dB", "Battlefield": "+4 dB", "Multimedia": "+4 dB",
+        "Action": "+6 dB", "Soundspace": "+8 dB", "Off": "-2 dB"}
+
+CSS = b"""
+window { background: #120607; color: #f2e6e6; }
+.title { font-size: 20px; font-weight: bold; letter-spacing: 4px; color: #ff2a3a; }
+.sub { color: #b9a3a5; font-size: 11px; letter-spacing: 2px; }
+.card { background: #22090b; border: 1px solid #4a1418; border-radius: 0; padding: 14px; }
+.card:hover { background: #2e0d10; border-color: #ff2a3a; }
+.card.active { background: #5a0a12; border: 2px solid #ff2a3a; }
+.pname { font-size: 15px; font-weight: bold; color: #ffffff; }
+.pdesc { font-size: 11px; color: #d6c3c5; }
+.pgain { font-size: 11px; color: #ff6b77; font-weight: bold; }
+.status { font-size: 11px; color: #b9a3a5; }
+.err { font-size: 11px; color: #ff8080; }
+"""
+
+
+class Wizard(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="ROG Audio Wizard")
+        self.set_default_size(620, 400)
+        self.set_border_width(22)
+        self.cards = []
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add(box)
+        t = Gtk.Label(label="AUDIO WIZARD", xalign=0)
+        t.get_style_context().add_class("title")
+        self.sub = Gtk.Label(label="ICEPOWER SOUND  ·  GL553VD", xalign=0)
+        self.sub.get_style_context().add_class("sub")
+        box.pack_start(t, False, False, 0)
+        box.pack_start(self.sub, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        grid.set_margin_top(12)
+        for i, name in enumerate(ctl.PROFILES):
+            ev = Gtk.EventBox()
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            for side in ("top", "bottom", "start", "end"):
+                getattr(inner, "set_margin_" + side)(12)
+            ev.get_style_context().add_class("card")
+            n = Gtk.Label(label=name, xalign=0)
+            n.get_style_context().add_class("pname")
+            d = Gtk.Label(label=DESCR[name], xalign=0)
+            d.get_style_context().add_class("pdesc")
+            g = Gtk.Label(label=GAIN[name], xalign=0)
+            g.get_style_context().add_class("pgain")
+            inner.pack_start(n, False, False, 0)
+            inner.pack_start(d, False, False, 0)
+            inner.pack_start(g, False, False, 0)
+            ev.add(inner)
+            ev.connect("button-press-event", lambda _w, _e, idx=i: self.choose(idx))
+            grid.attach(ev, i % 3, i // 3, 1, 1)
+            self.cards.append(ev)
+        box.pack_start(grid, True, True, 0)
+
+        prow = Gtk.Box(spacing=10)
+        self.protect = Gtk.Switch()
+        self.protect.set_active(ctl.load_settings().get("protect", False))
+        self.protect.connect("notify::active", self.on_protect)
+        pl = Gtk.Label(label="Clip protection  (off = exactly like Windows; on = no distortion at max volume)", xalign=0)
+        pl.get_style_context().add_class("status")
+        prow.pack_start(self.protect, False, False, 0)
+        prow.pack_start(pl, False, False, 0)
+        box.pack_end(prow, False, False, 6)
+
+        self.status = Gtk.Label(xalign=0)
+        self.status.get_style_context().add_class("status")
+        self.err = Gtk.Label(xalign=0)
+        self.err.set_line_wrap(True)
+        self.err.get_style_context().add_class("err")
+        box.pack_end(self.err, False, False, 0)
+        box.pack_end(self.status, False, False, 0)
+
+        self.current = ctl.load_settings()["profile"]
+        self.highlight()
+        self.refresh()
+        GLib.timeout_add_seconds(2, self.refresh)
+
+    def highlight(self):
+        for i, c in enumerate(self.cards):
+            (c.get_style_context().add_class if i == self.current
+             else c.get_style_context().remove_class)("active")
+
+    def choose(self, idx):
+        self.current = idx
+        self.highlight()
+
+        def work():
+            rc = ctl.cmd_set_profile(str(idx))
+            GLib.idle_add(self.after_set, rc)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_protect(self, sw, _param):
+        on = sw.get_active()
+
+        def work():
+            rc = ctl.cmd_protect("on" if on else "off")
+            GLib.idle_add(self.after_set, rc)
+        threading.Thread(target=work, daemon=True).start()
+
+    def after_set(self, rc):
+        self.err.set_text("" if rc == 0 else
+                          "Could not reach the audio filter. Run: rog-audio-wizard-ctl setup")
+        self.refresh()
+        return False
+
+    def refresh(self):
+        def work():
+            dump = ctl.pw_dump()
+            nid = ctl.find_filter_node(dump)
+            hw = ctl.find_hw_sink(dump)
+            out = ctl.OUTPUTS[ctl.active_output(dump, hw)]
+            GLib.idle_add(self.show_state, nid, out)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def show_state(self, nid, out):
+        if nid is None:
+            self.status.set_text("Filter not running")
+            if not self.err.get_text():
+                self.err.set_text("Run: rog-audio-wizard-ctl setup")
+        else:
+            self.status.set_text("Output: %s   ·   Profile: %s" % (out, ctl.PROFILES[self.current]))
+            if self.err.get_text().startswith("Run:"):
+                self.err.set_text("")
+        return False
+
+
+def main():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    w = Wizard()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

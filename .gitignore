@@ -1,0 +1,7 @@
+*.o
+__pycache__/
+*.pyc
+*.bin
+*.dll
+*.raw
+*.npy

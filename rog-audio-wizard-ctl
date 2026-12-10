@@ -1,0 +1,364 @@
+#!/usr/bin/python3
+"""rog-audio-wizard-ctl - controls the ROG Audio Wizard PipeWire filter (ICEsound tuning).
+
+    rog-audio-wizard-ctl status
+    rog-audio-wizard-ctl set-profile <0-5|name>
+    rog-audio-wizard-ctl clip-protection on|off   (off = exactly like Windows)
+    rog-audio-wizard-ctl setup          write the PipeWire config for this machine and restart PipeWire
+    rog-audio-wizard-ctl daemon         keep the filter as default output and follow speaker/headphone switching
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+PROFILES = ["War Room", "Battlefield", "Multimedia", "Action", "Soundspace", "Off"]
+OUTPUTS = ["Speakers", "Headphones", "Line out"]
+NODE_NAME = "rog_audio_wizard"
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "rog-audio-wizard")
+SETTINGS = os.path.join(CFG_DIR, "settings.json")
+PW_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")),
+                       "pipewire", "pipewire.conf.d", "90-rog-audio-wizard.conf")
+PLUGIN_CANDIDATES = [os.path.join(HOME, ".local", "lib", "rog-audio-wizard", "ice_wizard.so"),
+                     "/usr/local/lib/rog-audio-wizard/ice_wizard.so"]
+
+
+# ----------------------------------------------------------------------------- settings
+def load_settings():
+    s = {"profile": 4, "enabled": True, "protect": False}
+    try:
+        with open(SETTINGS) as f:
+            s.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    s["profile"] = max(0, min(5, int(s.get("profile", 4))))
+    return s
+
+
+def save_settings(s):
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = SETTINGS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=1)
+    os.replace(tmp, SETTINGS)
+
+
+# ----------------------------------------------------------------------------- pipewire helpers
+def run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def pw_dump():
+    rc, out, _ = run(["pw-dump"], timeout=15)
+    if rc != 0:
+        return []
+    try:
+        return json.loads(out)
+    except ValueError:
+        return []
+
+
+def nodes(dump):
+    for o in dump:
+        if o.get("type") == "PipeWire:Interface:Node":
+            yield o
+
+
+def props(o):
+    return (o.get("info") or {}).get("props") or {}
+
+
+def find_filter_node(dump):
+    for o in nodes(dump):
+        if props(o).get("node.name") == NODE_NAME:
+            return o["id"]
+    return None
+
+
+def find_hw_sink(dump):
+    """The laptop's built-in analog output (Realtek ALC235)."""
+    best = None
+    for o in nodes(dump):
+        p = props(o)
+        name = p.get("node.name", "")
+        if p.get("media.class") == "Audio/Sink" and name.startswith("alsa_output."):
+            score = 0
+            if "pci" in name:
+                score += 2
+            if "analog" in name:
+                score += 2
+            if "hdmi" in name.lower():
+                score -= 5
+            if best is None or score > best[0]:
+                best = (score, name, o["id"], p.get("device.id"))
+    return best
+
+
+def active_output(dump, hw):
+    """0 speaker, 1 headphones, 2 line out - from the ALSA device's active route."""
+    if not hw:
+        return 0
+    dev_id = hw[3]
+    for o in dump:
+        if o.get("id") != dev_id or o.get("type") != "PipeWire:Interface:Device":
+            continue
+        for r in ((o.get("info") or {}).get("params") or {}).get("Route", []):
+            if r.get("direction") != "Output":
+                continue
+            n = (r.get("name") or "").lower()
+            if "headphone" in n:
+                return 1
+            if "line" in n:
+                return 2
+            return 0
+    return 0
+
+
+def set_controls(node_id, profile=None, output=None, protect=None):
+    params = []
+    if protect is not None:
+        params += ['"ice:Clip protection"', "1" if protect else "0"]
+    if profile is not None:
+        params += ['"ice:Profile"', str(int(profile))]
+    if output is not None:
+        params += ['"ice:Output"', str(int(output))]
+    if len(params) == 0:
+        return True
+    rc, _, err = run(["pw-cli", "set-param", str(node_id), "Props", "{ params = [ %s ] }" % " ".join(params)])
+    return rc == 0
+
+
+def set_default_sink(name):
+    if run(["wpctl", "status"])[0] == 0:
+        dump = pw_dump()
+        nid = find_filter_node(dump)
+        if nid is not None and run(["wpctl", "set-default", str(nid)])[0] == 0:
+            return True
+    return run(["pw-metadata", "0", "default.configured.audio.sink", '{ "name": "%s" }' % name])[0] == 0
+
+
+# ----------------------------------------------------------------------------- setup
+def plugin_path():
+    for p in PLUGIN_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return PLUGIN_CANDIDATES[0]
+
+
+def write_pw_conf(hw_name, profile, protect=False):
+    conf = """# ROG Audio Wizard - ICEsound GL553VD tuning as a PipeWire filter (generated)
+context.modules = [
+  { name = libpipewire-module-filter-chain
+    args = {
+      node.description = "ROG Audio Wizard"
+      media.name       = "ROG Audio Wizard"
+      filter.graph = {
+        nodes = [
+          { type = ladspa name = ice plugin = "%(plugin)s" label = ice_wizard
+            control = { "Profile" = %(profile)d "Output" = 0 "Bypass" = 0 "Clip protection" = %(protect)d } }
+        ]
+        inputs  = [ "ice:In L" "ice:In R" ]
+        outputs = [ "ice:Out L" "ice:Out R" ]
+      }
+      audio.channels = 2
+      audio.position = [ FL FR ]
+      capture.props = {
+        node.name   = "%(node)s"
+        media.class = Audio/Sink
+        priority.session = 2000
+      }
+      playback.props = {
+        node.name      = "%(node)s.output"
+        node.passive   = true
+        target.object  = "%(hw)s"
+        node.target    = "%(hw)s"
+        stream.dont-remix = true
+      }
+    }
+  }
+]
+""" % {"plugin": plugin_path(), "profile": profile, "node": NODE_NAME, "hw": hw_name,
+       "protect": 1 if protect else 0}
+    os.makedirs(os.path.dirname(PW_CONF), exist_ok=True)
+    old = None
+    try:
+        with open(PW_CONF) as f:
+            old = f.read()
+    except OSError:
+        pass
+    if old != conf:
+        with open(PW_CONF, "w") as f:
+            f.write(conf)
+        return True
+    return False
+
+
+def configured_target():
+    try:
+        with open(PW_CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("target.object"):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        return None
+    return None
+
+
+def restart_pipewire():
+    run(["systemctl", "--user", "restart", "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
+        timeout=30)
+
+
+def cmd_setup(quiet=False):
+    dump = pw_dump()
+    if not dump:
+        print("error: PipeWire is not running (pw-dump returned nothing)", file=sys.stderr)
+        return 2
+    hw = find_hw_sink(dump)
+    if not hw:
+        print("error: no built-in ALSA output found", file=sys.stderr)
+        return 2
+    s = load_settings()
+    changed = write_pw_conf(hw[1], s["profile"], s["protect"])
+    if changed:
+        if not quiet:
+            print("wrote %s (output -> %s); restarting PipeWire" % (PW_CONF, hw[1]))
+        restart_pipewire()
+        for _ in range(40):
+            time.sleep(0.25)
+            if find_filter_node(pw_dump()) is not None:
+                break
+    dump = pw_dump()
+    nid = find_filter_node(dump)
+    if nid is None:
+        print("error: filter did not load - check `journalctl --user -u pipewire`", file=sys.stderr)
+        return 3
+    set_controls(nid, s["profile"], active_output(dump, find_hw_sink(dump)), s["protect"])
+    set_default_sink(NODE_NAME)
+    hw = find_hw_sink(dump)
+    if hw:
+        run(["wpctl", "set-volume", str(hw[2]), "1.0"])     # hardware at 0 dB like Windows
+    if not quiet:
+        print("ROG Audio Wizard active: profile %s" % PROFILES[s["profile"]])
+    return 0
+
+
+# ----------------------------------------------------------------------------- commands
+def parse_profile(v):
+    if v.isdigit():
+        return max(0, min(5, int(v)))
+    for i, n in enumerate(PROFILES):
+        if n.lower().replace(" ", "") == v.lower().replace(" ", ""):
+            return i
+    raise ValueError("unknown profile %r (use 0-5 or one of: %s)" % (v, ", ".join(PROFILES)))
+
+
+def cmd_set_profile(v):
+    p = parse_profile(v)
+    s = load_settings()
+    s["profile"] = p
+    save_settings(s)
+    dump = pw_dump()
+    nid = find_filter_node(dump)
+    if nid is None:
+        print("filter not running - run: rog-audio-wizard-ctl setup", file=sys.stderr)
+        return 3
+    ok = set_controls(nid, profile=p)
+    hw = find_hw_sink(dump)
+    if hw:   # keep the saved default in the config file too
+        write_pw_conf(hw[1], p, s["protect"])
+    print("profile: %s" % PROFILES[p] if ok else "error: could not set profile")
+    return 0 if ok else 4
+
+
+def cmd_protect(v):
+    on = v.lower() in ("on", "1", "yes", "true")
+    s = load_settings()
+    s["protect"] = on
+    save_settings(s)
+    dump = pw_dump()
+    nid = find_filter_node(dump)
+    hw = find_hw_sink(dump)
+    if hw:
+        write_pw_conf(hw[1], s["profile"], on)
+    if nid is None:
+        print("filter not running - run: rog-audio-wizard-ctl setup", file=sys.stderr)
+        return 3
+    ok = set_controls(nid, protect=on)
+    print("clip protection: %s" % ("on" if on else "off (exactly like Windows)") if ok else "error")
+    return 0 if ok else 4
+
+
+def cmd_status():
+    s = load_settings()
+    dump = pw_dump()
+    nid = find_filter_node(dump)
+    hw = find_hw_sink(dump)
+    print("profile=%s" % PROFILES[s["profile"]])
+    print("clip_protection=%s" % ("on" if s["protect"] else "off"))
+    print("filter_node=%s" % (nid if nid is not None else "not running"))
+    print("hardware_sink=%s" % (hw[1] if hw else "not found"))
+    print("output=%s" % OUTPUTS[active_output(dump, hw)])
+    return 0 if nid is not None else 3
+
+
+def cmd_daemon():
+    last = (None, None, None, None)
+    first = True
+    while True:
+        try:
+            dump = pw_dump()
+            nid = find_filter_node(dump)
+            hw = find_hw_sink(dump)
+            need_setup = hw is not None and (nid is None and first or configured_target() not in (None, hw[1]))
+            if need_setup:
+                cmd_setup(quiet=True)
+                dump = pw_dump()
+                nid = find_filter_node(dump)
+            first = False
+            if nid is not None:
+                s = load_settings()
+                out = active_output(dump, hw)
+                state = (nid, s["profile"], out, s["protect"])
+                if state != last:
+                    set_controls(nid, s["profile"], out, s["protect"])
+                    if last[0] != nid:
+                        set_default_sink(NODE_NAME)
+                    last = state
+        except Exception as e:  # keep running whatever happens
+            print("daemon: %s" % e, file=sys.stderr)
+        time.sleep(2)
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__.strip())
+        return 1
+    c = argv[1]
+    try:
+        if c == "status":
+            return cmd_status()
+        if c == "set-profile" and len(argv) == 3:
+            return cmd_set_profile(argv[2])
+        if c == "clip-protection" and len(argv) == 3:
+            return cmd_protect(argv[2])
+        if c == "setup":
+            return cmd_setup()
+        if c == "daemon":
+            return cmd_daemon()
+    except ValueError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
+    print(__doc__.strip())
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
