@@ -6,6 +6,9 @@
     rog-audio-wizard-ctl clip-protection on|off   (off = exactly like Windows)
     rog-audio-wizard-ctl setup          write the PipeWire config for this machine and restart PipeWire
     rog-audio-wizard-ctl daemon         keep the filter as default output and follow speaker/headphone switching
+
+Like the Windows original, the tuning applies only to the built-in Realtek outputs
+(speakers / headphone jack / line out). Bluetooth, USB and HDMI audio are never processed.
 """
 import json
 import os
@@ -132,6 +135,49 @@ def set_controls(node_id, profile=None, output=None, protect=None):
         return True
     rc, _, err = run(["pw-cli", "set-param", str(node_id), "Props", "{ params = [ %s ] }" % " ".join(params)])
     return rc == 0
+
+
+def default_sink_name(dump):
+    """node.name of the current default output, from the PipeWire "default" metadata."""
+    for o in dump:
+        if o.get("type") != "PipeWire:Interface:Metadata" or \
+                (o.get("props") or props(o)).get("metadata.name") != "default":
+            continue
+        for m in o.get("metadata") or []:
+            if m.get("key") == "default.audio.sink":
+                v = m.get("value")
+                if isinstance(v, str):
+                    try:
+                        v = json.loads(v)
+                    except ValueError:
+                        v = {}
+                return (v or {}).get("name")
+    return None
+
+
+def sink_names(dump, prefix):
+    return {props(o).get("node.name") for o in nodes(dump)
+            if props(o).get("media.class") == "Audio/Sink" and props(o).get("node.name", "").startswith(prefix)}
+
+
+def node_id(dump, name):
+    for o in nodes(dump):
+        if props(o).get("node.name") == name:
+            return o["id"]
+    return None
+
+
+def unsupported_output(dump):
+    """Description of the default output when it isn't the built-in Realtek one (e.g. Bluetooth), else None."""
+    d = default_sink_name(dump)
+    hw = find_hw_sink(dump)
+    if d is None or d == NODE_NAME or (hw and d == hw[1]):
+        return None
+    for o in nodes(dump):
+        p = props(o)
+        if p.get("node.name") == d:
+            return p.get("node.description") or d
+    return None
 
 
 def set_default_sink(name):
@@ -305,18 +351,45 @@ def cmd_status():
     print("clip_protection=%s" % ("on" if s["protect"] else "off"))
     print("filter_node=%s" % (nid if nid is not None else "not running"))
     print("hardware_sink=%s" % (hw[1] if hw else "not found"))
-    print("output=%s" % OUTPUTS[active_output(dump, hw)])
+    ext = unsupported_output(dump)
+    print("output=%s" % ("%s (not supported - Audio Wizard off)" % ext if ext else OUTPUTS[active_output(dump, hw)]))
     return 0 if nid is not None else 3
 
 
 def cmd_daemon():
     last = (None, None, None, None)
     first = True
+    bt_seen = None
     while True:
         try:
             dump = pw_dump()
             nid = find_filter_node(dump)
             hw = find_hw_sink(dump)
+            # Bluetooth is left untouched, as on Windows: a newly connected headset becomes the
+            # output (without the tuning); when it goes away, sound returns to the tuned speakers.
+            bt = sink_names(dump, "bluez_output.")
+            if bt_seen is not None and nid is not None:
+                new = bt - bt_seen
+                if new:
+                    bid = node_id(dump, sorted(new)[0])
+                    if bid is not None:
+                        run(["wpctl", "set-default", str(bid)])
+                        dump = pw_dump()
+            bt_seen = bt
+            # the tuned signal may only ever reach the built-in output, never Bluetooth/USB/HDMI
+            if nid is not None and hw is not None:
+                out_id = node_id(dump, NODE_NAME + ".output")
+                names = {o["id"]: props(o).get("node.name") for o in nodes(dump)}
+                wrong = [o for o in dump if o.get("type") == "PipeWire:Interface:Link"
+                         and (o.get("info") or {}).get("output-node-id") == out_id
+                         and names.get((o.get("info") or {}).get("input-node-id")) != hw[1]]
+                if out_id is not None and wrong:
+                    for l in wrong:
+                        run(["pw-cli", "destroy", str(l["id"])])
+                    for ch in ("FL", "FR"):
+                        run(["pw-link", "%s.output:output_%s" % (NODE_NAME, ch), "%s:playback_%s" % (hw[1], ch)])
+            if nid is not None and hw is not None and default_sink_name(dump) in (None, hw[1]):
+                set_default_sink(NODE_NAME)    # built-in output selected directly, or Bluetooth just left
             need_setup = hw is not None and (nid is None and first or configured_target() not in (None, hw[1]))
             if need_setup:
                 cmd_setup(quiet=True)
@@ -329,8 +402,8 @@ def cmd_daemon():
                 state = (nid, s["profile"], out, s["protect"])
                 if state != last:
                     set_controls(nid, s["profile"], out, s["protect"])
-                    if last[0] != nid:
-                        set_default_sink(NODE_NAME)
+                    if last[0] != nid and default_sink_name(dump) in (None, NODE_NAME, hw and hw[1]):
+                        set_default_sink(NODE_NAME)   # but never steal the output from a Bluetooth headset
                     last = state
         except Exception as e:  # keep running whatever happens
             print("daemon: %s" % e, file=sys.stderr)

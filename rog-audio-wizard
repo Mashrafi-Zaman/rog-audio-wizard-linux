@@ -142,20 +142,27 @@ class Wizard(Gtk.Window):
             dump = ctl.pw_dump()
             nid = ctl.find_filter_node(dump)
             hw = ctl.find_hw_sink(dump)
-            out = ctl.OUTPUTS[ctl.active_output(dump, hw)]
-            GLib.idle_add(self.show_state, nid, out)
+            ext = ctl.unsupported_output(dump)
+            out = ext if ext else ctl.OUTPUTS[ctl.active_output(dump, hw)]
+            GLib.idle_add(self.show_state, nid, out, bool(ext))
         threading.Thread(target=work, daemon=True).start()
         return True
 
-    def show_state(self, nid, out):
+    def show_state(self, nid, out, unsupported=False):
         if nid is None:
             self.status.set_text("Filter not running")
             if not self.err.get_text():
                 self.err.set_text("Run: rog-audio-wizard-ctl setup")
         else:
-            self.status.set_text("Output: %s   ·   Profile: %s" % (out, ctl.PROFILES[self.current]))
-            if self.err.get_text().startswith("Run:"):
-                self.err.set_text("")
+            if unsupported:   # same rule as the Windows app: "only supported endpoints"
+                self.status.set_text("Output: %s   ·   Audio Wizard is off for this device" % out)
+                if not self.err.get_text() or self.err.get_text().startswith(("Run:", "Warning:")):
+                    self.err.set_text("Warning: Audio Wizard only works with the built-in speakers, "
+                                      "headphone jack and line out.")
+            else:
+                self.status.set_text("Output: %s   ·   Profile: %s" % (out, ctl.PROFILES[self.current]))
+                if self.err.get_text().startswith(("Run:", "Warning:")):
+                    self.err.set_text("")
         return False
 
 

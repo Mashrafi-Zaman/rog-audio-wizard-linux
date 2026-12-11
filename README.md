@@ -41,6 +41,10 @@ the same float32 arithmetic.
 - 🎧 **All six Audio Wizard profiles**, each with its exact Windows gain and EQ.
 - 🎯 **Bit-exact.** The output matches ICEpower's original DSP code sample for sample. This was verified for every output and profile at 44.1, 48, 88.2 and 96 kHz.
 - 🔀 **Follows your output.** Speaker, headphone and line-out each get their own tuning, and the switch is automatic when you plug in headphones.
+- 🎧 **Built-in outputs only, like Windows.** Bluetooth, USB and HDMI audio are never processed.
+  - A Bluetooth headset that connects becomes the output and plays the plain sound.
+  - The app warns that Audio Wizard is off for that device, like the Windows message "only supported endpoints".
+  - When the headset disconnects, sound goes back to the tuned speakers.
 - 🛡️ **Optional clip protection.** A look-ahead limiter (off by default, as on Windows) for loud music at 100 % volume.
 - 🪶 **Native and light.** A small C LADSPA plugin in a PipeWire filter-chain adds negligible CPU load and latency. No PulseAudio effects and no EasyEffects needed.
 - 👤 **User-level install.** No `sudo` for the app itself. A systemd *user* service keeps it the default output.
@@ -86,7 +90,7 @@ this release carries the tuning for **`0x104315E0`**, the Realtek ALC235 in the 
 Requires **PipeWire**, which is the default on Fedora, Arch, CachyOS, Manjaro, Ubuntu 22.10+, Mint 22+ and Pop!_OS 22.04+.
 
 ```sh
-tar xzf rog-audio-wizard-linux-1.0.0.tar.gz
+tar xzf rog-audio-wizard-linux-1.0.1.tar.gz
 cd rog-audio-wizard
 ./install.sh        # as your normal user, NOT sudo
 ```
